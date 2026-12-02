@@ -167,7 +167,9 @@ def guardar_cuarentena(tabla: str, df: pl.DataFrame, motivo_col: str = "motivo")
     if df.is_empty():
         return None
     carpeta = _carpeta_tabla("cuarentena", tabla)
-    destino = carpeta / f"{tabla}_{_ahora_utc():%Y%m%dT%H%M%S}.parquet"
+    # Las tablas por fuente («fact_serie_macro/fuente=banrep_tasas») ya tienen su carpeta: el archivo usa
+    # solo el último tramo (antes el nombre llevaba la barra y apuntaba a una carpeta que no existe)
+    destino = carpeta / f"{Path(tabla).name}_{_ahora_utc():%Y%m%dT%H%M%S}.parquet"
     df.write_parquet(destino)
     return destino
 
