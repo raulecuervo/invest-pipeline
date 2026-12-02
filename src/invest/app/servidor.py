@@ -724,6 +724,35 @@ def asignacion_calcular(cuerpo: dict = Body(...)):
     return responder(r)
 
 
+@app.post("/api/asignacion/validacion")
+def asignacion_validacion(cuerpo: dict = Body(...)):
+    """Validación fuera de muestra (walk-forward) de los métodos y del puntaje de factores (etapa 4)."""
+    from invest import asignacion as asg
+    from invest import validacion_asignacion as va
+    benchmark = None
+    perfil_id = cuerpo.get("perfil_id")
+    if perfil_id:
+        perfiles = usuario.leer("dim_perfil").filter(pl.col("perfil_id") == perfil_id).sort("version")
+        if not perfiles.is_empty():
+            perfil = perfiles.row(-1, named=True)
+            asignacion_perfil = usuario.leer("dim_perfil_asignacion").filter(
+                (pl.col("perfil_id") == perfil_id) & (pl.col("version") == perfil["version"])).to_dicts()
+            benchmark = asg._benchmark(perfil, asignacion_perfil, [])[0]
+    try:
+        r = va.validar(activos=cuerpo.get("activos") or None, moneda=str(cuerpo.get("moneda") or "COP"),
+                       volatilidad_objetivo=float(cuerpo.get("volatilidad_objetivo") or 0.10),
+                       maximo_por_activo=float(cuerpo.get("maximo_por_activo") or 0.6),
+                       frecuencia=str(cuerpo.get("frecuencia") or "anual"), con_costos=bool(cuerpo.get("con_costos", True)),
+                       benchmark=benchmark, datos=_datos_bt())
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    try:
+        r["factores"] = va.validar_factores()
+    except ValueError as e:
+        r["factores"] = {"error": str(e)}
+    return responder(r)
+
+
 def _ruta_escenarios() -> Path:
     return data_dir() / "usuario" / "escenarios_laboratorio.json"
 

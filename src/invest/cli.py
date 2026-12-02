@@ -173,6 +173,14 @@ def main(argv: list[str] | None = None) -> int:
     pa.add_argument("--maximo", type=float, default=60.0, help="peso máximo por activo, %%")
     pa.add_argument("--moneda", default="COP", choices=["COP", "USD"])
 
+    pva = sub.add_parser("validar-asignacion", help="Validación fuera de muestra de los métodos de asignación y del puntaje de factores")
+    pva.add_argument("--activos", help="activos separados por coma (por omisión los de config/supuestos_mercado.yaml)")
+    pva.add_argument("--volatilidad", type=float, default=10.0, help="volatilidad objetivo, %% anual")
+    pva.add_argument("--maximo", type=float, default=60.0, help="peso máximo por activo, %%")
+    pva.add_argument("--moneda", default="COP", choices=["COP", "USD"])
+    pva.add_argument("--frecuencia", default="anual", choices=["anual", "semestral", "trimestral"])
+    pva.add_argument("--sin-costos", action="store_true")
+
     pins = sub.add_parser("inspeccionar", help="Prueba en vivo la estructura de la SFC (no guarda)")
     pins.add_argument("especie", nargs="?", default="coc04paao008")
 
@@ -201,6 +209,38 @@ def main(argv: list[str] | None = None) -> int:
     if a.comando == "dims":
         for nombre, ruta in dims.construir().items():
             print(f"  {nombre}: {ruta}")
+        return 0
+
+    if a.comando == "validar-asignacion":
+        from invest import validacion_asignacion as va
+
+        try:
+            r = va.validar(activos=[x.strip() for x in a.activos.split(",")] if a.activos else None, moneda=a.moneda,
+                           volatilidad_objetivo=a.volatilidad / 100, maximo_por_activo=a.maximo / 100,
+                           frecuencia=a.frecuencia, con_costos=not a.sin_costos)
+        except ValueError as e:
+            print(f"No se pudo: {e}")
+            return 2
+        p = r["periodo"]
+        print(f"Fuera de muestra: {p['desde']} a {p['hasta']} ({p['meses']} meses, {len(r['pesos'])} rebalanceos, {a.frecuencia})")
+        print(f"{'método':22} {'retorno':>8} {'real':>7} {'vol':>6} {'caída':>7} {'sharpe':>6} {'vs bench':>9} {'t':>6}")
+        for m in r["metodos"].values():
+            x, c = m["metricas"], m["contra_benchmark"]
+            t = f"{c['t']:6.2f}" if c.get("t") is not None else "     —"
+            print(f"{m['nombre'][:22]:22} {x['retorno_anual'] * 100:7.1f}% {(x.get('retorno_real_anual') or 0) * 100:6.1f}% "
+                  f"{x['volatilidad_anual'] * 100:5.1f}% {x['caida_maxima'] * 100:6.1f}% {(x.get('sharpe') or 0):6.2f} "
+                  f"{c['exceso_anual'] * 100:8.1f}% {t}")
+        try:
+            f = va.validar_factores()
+            for clave, rotulo in (("todo", "todo el periodo"), ("fuera_de_muestra", "desde 2018")):
+                d = f.get(clave) or {}
+                if d:
+                    print(f"Factores, tercio superior vs todas ({rotulo}, {d['meses']} meses): "
+                          f"{d['exceso_neto_anual'] * 100:+.1f} % al año neto de costos (t {d['t']:.2f})")
+        except ValueError as e:
+            print(f"Factores: {e}")
+        for x in r["avisos"]:
+            print(f"Aviso: {x}")
         return 0
 
     if a.comando == "asignacion":

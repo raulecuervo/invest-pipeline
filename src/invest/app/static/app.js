@@ -1778,7 +1778,7 @@ paginas.asignacion = async (v) => {
       el("p", { class: "desc" }, "Si cree que un activo rendirá distinto del supuesto, escríbalo con su confianza: Black-Litterman mezcla la vista con el supuesto según esa confianza y según cómo se mueve el activo con los demás."),
       vistas, el("div", { style: { marginTop: "8px" } }, botonVista)),
     el("div", { style: { display: "flex", gap: "12px", alignItems: "center" } }, calcularBoton, estadoTxt),
-    supuestosCaja, resultados);
+    supuestosCaja, resultados, seccionValidacion(() => parametros(), nombre));
   perfil.addEventListener("change", () => {
     const p = (estado.perfiles || []).find((x) => x.perfil_id === perfil.value);
     if (p) estadoTxt.textContent = "Al calcular se usan la volatilidad objetivo y la moneda del perfil, salvo que las cambie aquí.";
@@ -1849,6 +1849,78 @@ paginas.asignacion = async (v) => {
   };
   calcularBoton.onclick();
 };
+
+// Etapa 4: ¿los métodos le habrían ganado a la mezcla simple, sin mirar al futuro?
+const COLORES_METODO = { optimizada: "#6E9BFF", hrp: "#3DDC97", benchmark: "#FFB547", iguales: "#C792EA" };
+function seccionValidacion(parametros, nombre) {
+  const frecuencia = el("select", { "aria-label": "Rebalanceo de la validación" }, el("option", { value: "anual" }, "Cada año"),
+    el("option", { value: "semestral" }, "Cada semestre"), el("option", { value: "trimestral" }, "Cada trimestre"));
+  const boton = el("button", { type: "button", class: "boton primario" }, "Validar con la historia");
+  const estado = el("span", { class: "nota", role: "status" });
+  const caja = el("div", { style: { display: "flex", flexDirection: "column", gap: "16px" } });
+  boton.onclick = async () => {
+    boton.disabled = true; estado.textContent = "Recorriendo la historia: unos segundos…";
+    try {
+      const r = await postear("/api/asignacion/validacion", { ...parametros(), frecuencia: frecuencia.value });
+      estado.textContent = ""; pintarValidacion(caja, r, nombre);
+    } catch (e) { estado.textContent = "No se pudo: " + String(e.message || e).replace(/^\d+ · /, ""); }
+    boton.disabled = false;
+  };
+  return el("section", { class: "panel" },
+    el("h2", {}, "¿Funciona fuera de muestra?"),
+    el("p", { class: "desc" }, "Recorre la historia como si estuviera en cada fecha: con los supuestos y la covarianza que se conocían ese día elige los pesos de cada método, los mantiene hasta el siguiente rebalanceo con los retornos que de verdad ocurrieron y paga los costos. Se compara con el benchmark y con pesos iguales (1/N), la vara que muchas optimizaciones no superan. Usa los activos, la moneda, la volatilidad y el máximo de arriba."),
+    el("div", { style: { display: "flex", gap: "12px", alignItems: "center", flexWrap: "wrap" } },
+      el("span", { class: "control" }, el("span", { class: "rotulo-control" }, "Rebalancear"), frecuencia), boton, estado),
+    caja);
+}
+function pintarValidacion(caja, r, nombre) {
+  const metodos = ["optimizada", "hrp", "benchmark", "iguales"];
+  const grafico = el("div", { class: "grafico" });
+  const azar = (c) => c.t == null ? "—" : Math.abs(c.t) >= 2 ? `sí (t ${num(c.t, 2)})` : `no (t ${num(c.t, 2)})`;
+  const filas = metodos.map((k) => {
+    const m = r.metodos[k].metricas, c = r.metodos[k].contra_benchmark, c5 = r.metodos[k].contra_benchmark_5a || {};
+    return { k, nombre: r.metodos[k].nombre, ret: m.retorno_anual, real: m.retorno_real_anual, vol: m.volatilidad_anual, dd: m.caida_maxima,
+      sharpe: m.sharpe, rot: m.rotacion_anual, costos: m.costos_anuales, exceso: k === "benchmark" ? null : c.exceso_anual,
+      azar: k === "benchmark" ? "" : azar(c), gana: k === "benchmark" ? null : c.ventanas_3a_gana, exceso5: k === "benchmark" ? null : c5.exceso_anual };
+  });
+  const cols = [{ k: "nombre", t: "Método", izq: true, f: (x) => el("span", {}, el("i", { class: "muestra-media", style: { background: COLORES_METODO[x.k] } }), " ", x.nombre) },
+    { k: "ret", t: "Retorno anual", f: (x) => pct(x.ret, 1) }, { k: "real", t: "Real", f: (x) => pct(x.real, 1) },
+    { k: "vol", t: "Volatilidad", f: (x) => pct(x.vol, 1) }, { k: "dd", t: "Caída máxima", f: (x) => pct(x.dd, 1) },
+    { k: "sharpe", t: "Sharpe", f: (x) => x.sharpe == null ? "—" : num(x.sharpe, 2) },
+    { k: "rot", t: "Rotación · costos por año", f: (x) => `${pct(x.rot, 0)} · ${pct(x.costos, 2)}` },
+    { k: "exceso", t: "Contra el benchmark", f: (x) => x.exceso == null ? "—" : pct(x.exceso, 1) },
+    { k: "azar", t: "¿Se distingue del azar?" }, { k: "gana", t: "Ventanas de 3 años que gana", f: (x) => x.gana == null ? "—" : pct(x.gana, 0) },
+    { k: "exceso5", t: "Últimos 5 años", f: (x) => x.exceso5 == null ? "—" : pct(x.exceso5, 1) }];
+  // Pesos de la optimizada en cada rebalanceo (cada año, o el primero de cada año)
+  const vistos = new Set();
+  const pesosAnuales = r.pesos.filter((p) => { const y = p.fecha.slice(0, 4); if (vistos.has(y)) return false; vistos.add(y); return true; });
+  const activos = r.parametros.activos;
+  const colsPesos = [{ k: "fecha", t: "Fecha", izq: true, f: (p) => fechaCorta(p.fecha) + (p.minima ? " *" : "") },
+    ...activos.map((a) => ({ k: a, t: nombre(a).replace(/ \(.*\)$/, ""), f: (p) => p.optimizada[a] ? pct(p.optimizada[a], 0) : "·" }))];
+  const supPorFecha = new Map(r.supuestos.map((s) => [s.fecha, s]));
+  const colsSup = [{ k: "fecha", t: "Fecha", izq: true, f: (p) => fechaCorta(p.fecha) }, ...activos.map((a) => ({ k: a, t: nombre(a).replace(/ \(.*\)$/, ""), f: (p) => pct(supPorFecha.get(p.fecha)?.[a], 1) }))];
+  const f = r.factores || {};
+  const filaFactor = (nombreFila, d) => !d || !d.superior ? null : { nombre: nombreFila, desde: d.desde, meses: d.meses,
+    sup: d.superior.retorno_anual_neto, uni: d.universo.retorno_anual_neto, exceso: d.exceso_neto_anual, azar: azar({ t: d.t }) };
+  const filasF = [filaFactor("Todo el periodo", f.todo), filaFactor("Desde 2018 (fuera de muestra)", f.fuera_de_muestra)].filter(Boolean);
+  caja.replaceChildren(
+    el("div", { class: "sub" }, `${fecha(r.periodo.desde)} a ${fecha(r.periodo.hasta)} · ${r.periodo.meses} meses fuera de muestra · ${r.pesos.length} rebalanceos`),
+    el("div", { class: "encabezado" }, el("h3", { class: "rotulo-control" }, "Valor de 100 invertidos"), leyenda(metodos.map((k) => [COLORES_METODO[k], r.metodos[k].nombre]))),
+    grafico,
+    tabla(cols, filas),
+    el("p", { class: "desc" }, "«Contra el benchmark» es la diferencia de retorno por año; solo cuenta como ventaja si se distingue del azar (estadístico t de Newey-West de 2 o más). Un método con menos volatilidad puede rendir menos y aun así ser mejor por unidad de riesgo: compare también el Sharpe y la caída máxima."),
+    el("details", {}, el("summary", { class: "nota", style: { cursor: "pointer" } }, "Pesos que eligió la optimizada en cada año (* = la volatilidad objetivo era imposible: mínima volatilidad)"), tabla(colsPesos, pesosAnuales)),
+    el("details", {}, el("summary", { class: "nota", style: { cursor: "pointer" } }, "Supuestos de retorno real que se conocían en cada fecha"), tabla(colsSup, pesosAnuales)),
+    el("h3", { class: "rotulo-control", style: { marginTop: "8px" } }, "El puntaje de factores dentro de las acciones"),
+    el("p", { class: "desc" }, `Tercio superior del puntaje de cada mes contra todas las acciones con puntaje (unas ${f.acciones_por_mes || "—"} por mes), a pesos iguales y neto de ${pct(f.costo, 1)} por operación. Los factores se eligieron mirando 2008–2017: solo desde 2018 es una prueba limpia.`),
+    filasF.length ? tabla([{ k: "nombre", t: "Periodo", izq: true }, { k: "meses", t: "Meses" }, { k: "sup", t: "Tercio superior", f: (x) => pct(x.sup, 1) },
+      { k: "uni", t: "Todas", f: (x) => pct(x.uni, 1) }, { k: "exceso", t: "Diferencia por año", f: (x) => pct(x.exceso, 1) }, { k: "azar", t: "¿Se distingue del azar?" }], filasF)
+      : el("div", { class: "vacio" }, f.error || "Sin puntajes mensuales."),
+    el("ul", { class: "desc" }, r.avisos.filter((a) => !/se salta/.test(a)).map((a) => el("li", {}, a)),
+      r.avisos.some((a) => /se salta/.test(a)) ? el("li", {}, "Fechas sin supuesto para algún activo (se saltan): " + r.avisos.filter((a) => /se salta/.test(a)).map((a) => a.slice(0, 7)).join(", ")) : null));
+  lineas(grafico, metodos.map((k) => ({ nombre: r.metodos[k].nombre, color: COLORES_METODO[k], discontinua: k === "benchmark",
+    puntos: r.serie.map((p) => ({ x: p.fecha, y: p[k] })) })), { alto: 260, titulo: "Validación fuera de muestra", fy: (x) => num(x, 0) });
+}
 
 // ===== Documentos =====
 // Los PDF y anexos descargados (Superfinanciera, sitios de las compañías, puestos a mano), por categoría,

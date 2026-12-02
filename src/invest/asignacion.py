@@ -68,32 +68,56 @@ def _promedio_convergencia(ahora: float, neutral: float, anios_conv: float, hori
     return (anios_conv * (ahora + neutral) / 2 + (horizonte - anios_conv) * neutral) / horizonte
 
 
-def _acciones_co(cfg: dict, especie: str | None = None) -> tuple[float, list[tuple[str, float]], str]:
-    """Rendimiento por dividendo + crecimiento real + regreso parcial del P/U (universo líquido, o una acción)."""
-    a = cfg.get("acciones_co", {})
+def _tablas_acciones(datos: bt.Datos | None) -> tuple[pl.DataFrame | None, pl.DataFrame | None]:
+    """Valoración y liquidez diaria, leídas una vez por objeto de datos (la validación las pide en cada fecha)."""
+    if datos is not None and getattr(datos, "_valoracion", None) is not None:
+        return datos._valoracion, datos._liquidez
     val = storage.leer_tabla("gold", "fact_valoracion")
-    ficha = storage.leer_tabla("gold", "fact_ficha_accion")
+    liq = storage.leer_tabla("gold", "fact_liquidez_diaria")
+    if liq is not None:
+        liq = liq.select("fecha", "especie", "liquida")
+    if datos is not None:
+        datos._valoracion, datos._liquidez = val, liq
+    return val, liq
+
+
+def _acciones_co(cfg: dict, especie: str | None = None, hasta: date | None = None,
+                 datos: bt.Datos | None = None) -> tuple[float, list[tuple[str, float]], str]:
+    """Rendimiento por dividendo + crecimiento real + regreso parcial del P/U (universo líquido, o una acción),
+    con lo conocido hasta ``hasta`` (por omisión, hoy)."""
+    a = cfg.get("acciones_co", {})
+    val, liq = _tablas_acciones(datos)
     if val is None or val.is_empty():
         raise ValueError("Sin valoración de las acciones (gold/fact_valoracion)")
+    if hasta is not None:
+        val = val.filter(pl.col("fecha") <= hasta)
+        liq = None if liq is None else liq.filter(pl.col("fecha") <= hasta)
     if especie:
         especies = [especie]
-    elif ficha is not None and not ficha.is_empty():
-        f = ficha.filter(pl.col("fecha") == ficha.get_column("fecha").max()) if "fecha" in ficha.columns else ficha
-        especies = f.filter(pl.col("liquida")).get_column("especie").unique().to_list()
+    elif liq is not None and not liq.is_empty():
+        ultimo = liq.get_column("fecha").max()
+        especies = liq.filter((pl.col("fecha") == ultimo) & pl.col("liquida")).get_column("especie").unique().to_list()
     else:
         especies = val.get_column("especie").unique().to_list()
     v = val.filter(pl.col("especie").is_in(especies))
+    if v.is_empty():
+        raise ValueError("Sin valoración de las acciones a esa fecha")
     hoy = v.get_column("fecha").max()
-    actual = v.sort("fecha").group_by("especie").agg(pl.all().last())
+    # Solo los datos del último mes (una acción sin valoración reciente no cuenta como «de hoy»)
+    actual = v.filter(pl.col("fecha") >= hoy - timedelta(days=45)).sort("fecha").group_by("especie").agg(pl.all().last())
     dy = actual.filter(pl.col("rendimiento_dividendo_12m").is_between(0, 0.3)).get_column("rendimiento_dividendo_12m").median()
     pu_hoy = actual.filter(pl.col("p_u").is_between(0.5, 60)).get_column("p_u").median()
     desde = hoy - timedelta(days=int(365.25 * a.get("anios_historia_pu", 10)))
     hist = (v.filter((pl.col("fecha") >= desde) & pl.col("p_u").is_between(0.5, 60))
             .group_by("fecha").agg(pl.col("p_u").median()).get_column("p_u").median())
-    if dy is None or pu_hoy is None or hist is None:
-        raise ValueError("Sin rendimiento por dividendo o P/U suficientes para el supuesto de acciones")
+    if dy is None:
+        raise ValueError("Sin rendimiento por dividendo para el supuesto de acciones")
     g = float(a.get("crecimiento_real", 0.015))
     f = float(a.get("reversion_valoracion", 0.5))
+    if pu_hoy is None or hist is None:  # antes de 2015 no hay utilidades NIIF: sin el término de valoración
+        componentes = [("Rendimiento por dividendo (mediana)", float(dy)), ("Crecimiento real de largo plazo", g),
+                       ("Sin P/U a esa fecha: no se ajusta por valoración", 0.0)]
+        return float(dy) + g, componentes, f"{len(especies)} acciones, al {hoy.isoformat()}"
     valoracion = (hist / pu_hoy) ** (f / 10) - 1
     componentes = [("Rendimiento por dividendo (mediana de hoy)", float(dy)), ("Crecimiento real de largo plazo", g),
                    (f"Regreso del P/U de {pu_hoy:.1f} hacia su mediana de 10 años ({hist:.1f}), la mitad en 10 años".replace(".", ",") if f == 0.5 else f"Regreso del P/U de {pu_hoy:.1f} hacia su mediana de 10 años ({hist:.1f}), {f * 100:.0f} % en 10 años".replace(".", ","), valoracion)]
@@ -101,8 +125,20 @@ def _acciones_co(cfg: dict, especie: str | None = None) -> tuple[float, list[tup
     return float(dy) + g + valoracion, componentes, nota
 
 
-def supuestos(activos: list[str], datos: bt.Datos | None = None, ajustes: dict[str, float] | None = None) -> dict[str, dict]:
-    """{activo: {real, bajo, alto, componentes [(texto, valor)], nota, ajustado}} — retorno real anual esperado a 10 años."""
+def _serie_a(datos: bt.Datos, serie_id: str, hasta: date | None) -> pl.DataFrame:
+    """La serie con lo publicado hasta ``hasta``: las mensuales (fechadas el día 1, como la tasa larga de la
+    OCDE) se conocen unos 45 días después."""
+    s = datos.macro(serie_id)
+    if hasta is None or s.is_empty():
+        return s
+    mensual = bool(s.get_column("fecha").dt.day().eq(1).all())
+    return s.filter(pl.col("fecha") <= (hasta - timedelta(days=45) if mensual else hasta))
+
+
+def supuestos(activos: list[str], datos: bt.Datos | None = None, ajustes: dict[str, float] | None = None,
+              hasta: date | None = None) -> dict[str, dict]:
+    """{activo: {real, bajo, alto, componentes [(texto, valor)], nota, ajustado}} — retorno real anual esperado a 10 años,
+    con lo conocido hasta ``hasta`` (por omisión, hoy; la validación fuera de muestra lo pide en cada fecha)."""
     cfg = config()
     datos = datos or bt.Datos()
     inf = cfg.get("inflacion_esperada", {})
@@ -118,9 +154,9 @@ def supuestos(activos: list[str], datos: bt.Datos | None = None, ajustes: dict[s
         tipo = a.get("tipo") or ("accion" if aid.startswith("accion:") else "fic" if aid.startswith("fic:") else "")
         componentes, nota = [], ""
         if tipo in ("tasa", "cdt") and a.get("moneda", "COP") == "COP":
-            tasa, f = _ultimo(datos.macro(a["series"][0]))
+            tasa, f = _ultimo(_serie_a(datos, a["series"][0], hasta))
             if tasa is None and len(a["series"]) > 1:
-                tasa, f = _ultimo(datos.macro(a["series"][1]))
+                tasa, f = _ultimo(_serie_a(datos, a["series"][1], hasta))
             if tasa is None:
                 continue
             ahora = _real(tasa / 100, pi_cop)
@@ -129,7 +165,7 @@ def supuestos(activos: list[str], datos: bt.Datos | None = None, ajustes: dict[s
                            (f"Va hacia la tasa real neutral en {conv:.0f} años", neutral_cop)]
             nota = f"tasa al {f.isoformat()}"
         elif tipo == "tasa":  # efectivo en dólares
-            tasa, f = _ultimo(datos.macro(a["series"][0]))
+            tasa, f = _ultimo(_serie_a(datos, a["series"][0], hasta))
             if tasa is None:
                 continue
             ahora = _real(tasa / 100, pi_usd)
@@ -139,7 +175,7 @@ def supuestos(activos: list[str], datos: bt.Datos | None = None, ajustes: dict[s
                            ("En pesos: la devaluación compensa la diferencia de inflación a largo plazo", 0.0)]
             nota = f"tasa al {f.isoformat()}"
         elif tipo == "bono":
-            tasa, f = _ultimo(datos.macro(a["series"][0]))
+            tasa, f = _ultimo(_serie_a(datos, a["series"][0], hasta))
             if tasa is None:
                 continue
             pi = pi_usd if a.get("moneda") == "USD" else pi_cop
@@ -150,11 +186,11 @@ def supuestos(activos: list[str], datos: bt.Datos | None = None, ajustes: dict[s
             nota = f"tasa al {f.isoformat()}"
         elif tipo in ("indice", "accion"):
             try:
-                real, componentes, nota = _acciones_co(cfg, aid.split(":", 1)[1] if tipo == "accion" else None)
+                real, componentes, nota = _acciones_co(cfg, aid.split(":", 1)[1] if tipo == "accion" else None, hasta, datos)
             except ValueError:
                 continue
         elif tipo == "fic":
-            base = supuestos(["efectivo_cop"], datos).get("efectivo_cop")
+            base = supuestos(["efectivo_cop"], datos, hasta=hasta).get("efectivo_cop")
             if not base:
                 continue
             real, componentes = base["real"], [("Aproximado como efectivo en pesos (un FIC no tiene supuesto propio)", base["real"])]
@@ -171,10 +207,12 @@ def supuestos(activos: list[str], datos: bt.Datos | None = None, ajustes: dict[s
 
 
 # --------------------------------------------------------------------------- escenarios
-def retornos_mensuales(activos: list[str], moneda: str, datos: bt.Datos, anios: int) -> tuple[np.ndarray, list[date], list[str]]:
-    """Retornos mensuales de los últimos ``anios`` años, en la moneda de la cartera, en el periodo común."""
+def retornos_mensuales(activos: list[str], moneda: str, datos: bt.Datos, anios: int,
+                       hasta: date | None = None) -> tuple[np.ndarray, list[date], list[str]]:
+    """Retornos mensuales de los ``anios`` años hasta ``hasta`` (por omisión, el último mes cerrado), en la moneda
+    de la cartera, en el periodo común."""
     hoy = date.today()
-    fin = date(hoy.year, hoy.month, 1) - timedelta(days=1)
+    fin = bt.fin_de_mes(hasta) if hasta else date(hoy.year, hoy.month, 1) - timedelta(days=1)
     meses = bt.meses_entre(date(fin.year - anios, fin.month, 1), fin)
     trm = bt._al_fin_de_mes(datos.trm(), meses)
     columnas, avisos = [], []
@@ -183,8 +221,19 @@ def retornos_mensuales(activos: list[str], moneda: str, datos: bt.Datos, anios: 
         columnas.append(bt.en_moneda(nivel, bt.activo(a).moneda, moneda, trm))
     m = np.column_stack(columnas)
     validos = ~np.isnan(m).any(axis=1)
-    k0 = int(np.flatnonzero(validos)[0]) if validos.any() else len(meses)
-    m, meses = m[k0:], meses[k0:]
+    # Periodo común: del primer al último mes con dato en todos los activos (el mes recién cerrado puede no
+    # tener aún las series mensuales); los huecos intermedios se rellenan con el último nivel conocido.
+    if not validos.any():
+        return np.empty((0, len(activos))), [], avisos
+    k0, k1 = int(np.flatnonzero(validos)[0]), int(np.flatnonzero(validos)[-1])
+    if k1 < len(meses) - 1:
+        avisos.append(f"Los retornos llegan hasta {meses[k1]:%Y-%m}: el mes siguiente aún no tiene dato en todas las series.")
+    m, meses = m[k0:k1 + 1], meses[k0:k1 + 1]
+    for j in range(m.shape[1]):
+        col = m[:, j]
+        for i in range(1, len(col)):
+            if np.isnan(col[i]):
+                col[i] = col[i - 1]
     r = m[1:] / m[:-1] - 1
     return r, meses[1:], avisos
 
@@ -216,14 +265,50 @@ def _benchmark(perfil: dict | None, asignacion: list[dict], activos: list[str]) 
     return {k: float(v) for k, v in base.items()}, f"la de referencia para el objetivo «{objetivo}» (config/supuestos_mercado.yaml)"
 
 
+def pesos_optimizada(X, volatilidad_objetivo: float, maximo_por_activo: float, prior=None) -> tuple[np.ndarray, bool]:
+    """Mayor retorno esperado con volatilidad hasta la objetivo y máximo por activo; si no hay solución, la de
+    mínima volatilidad. Devuelve (pesos, si fue la de mínima)."""
+    import warnings
+
+    from skfolio import RiskMeasure
+    from skfolio.moments import LedoitWolf
+    from skfolio.optimization import MeanRisk, ObjectiveFunction
+    from skfolio.prior import EmpiricalPrior
+
+    prior = prior or EmpiricalPrior(covariance_estimator=LedoitWolf())
+    opt = MeanRisk(objective_function=ObjectiveFunction.MAXIMIZE_RETURN, risk_measure=RiskMeasure.CVAR,
+                   max_standard_deviation=volatilidad_objetivo / math.sqrt(12), max_weights=maximo_por_activo,
+                   prior_estimator=prior, raise_on_failure=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)  # si no hay solución se usa la de mínima volatilidad (abajo)
+        opt.fit(X)
+    w = getattr(opt, "weights_", None)
+    if w is not None and not np.isnan(w).any():
+        return np.asarray(w, dtype=float), False
+    minimo = MeanRisk(objective_function=ObjectiveFunction.MINIMIZE_RISK, risk_measure=RiskMeasure.VARIANCE,
+                      max_weights=maximo_por_activo, prior_estimator=prior)
+    minimo.fit(X)
+    return np.asarray(minimo.weights_, dtype=float), True
+
+
+def pesos_hrp(X, maximo_por_activo: float) -> np.ndarray:
+    from skfolio import RiskMeasure
+    from skfolio.moments import LedoitWolf
+    from skfolio.optimization import HierarchicalRiskParity
+    from skfolio.prior import EmpiricalPrior
+
+    hrp = HierarchicalRiskParity(risk_measure=RiskMeasure.VARIANCE, max_weights=maximo_por_activo,
+                                 prior_estimator=EmpiricalPrior(covariance_estimator=LedoitWolf()))
+    hrp.fit(X)
+    return np.asarray(hrp.weights_, dtype=float)
+
+
 def calcular(activos: list[str] | None = None, moneda: str = "COP", volatilidad_objetivo: float = 0.10,
              maximo_por_activo: float = 0.6, vistas: list[dict] | None = None, ajustes: dict[str, float] | None = None,
              perfil: dict | None = None, asignacion_perfil: list[dict] | None = None, datos: bt.Datos | None = None) -> dict:
     """Las tres carteras. vistas: [{activo, retorno_real (anual), confianza (0–1)}]; ajustes: {activo: retorno real anual}."""
     import pandas as pd
-    from skfolio import RiskMeasure
     from skfolio.moments import LedoitWolf
-    from skfolio.optimization import HierarchicalRiskParity, MeanRisk, ObjectiveFunction
     from skfolio.prior import BlackLitterman, EmpiricalPrior
 
     cfg = config()
@@ -269,25 +354,11 @@ def calcular(activos: list[str] | None = None, moneda: str = "COP", volatilidad_
         if textos:
             prior = BlackLitterman(views=textos, view_confidences=confianzas,
                                    prior_estimator=EmpiricalPrior(covariance_estimator=LedoitWolf()))
-    tope = volatilidad_objetivo / math.sqrt(12)
-    opt = MeanRisk(objective_function=ObjectiveFunction.MAXIMIZE_RETURN, risk_measure=RiskMeasure.CVAR,
-                   max_standard_deviation=tope, max_weights=maximo_por_activo, prior_estimator=prior, raise_on_failure=False)
-    import warnings
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)  # si no hay solución se usa la de mínima volatilidad (abajo)
-        opt.fit(X)
-    w_opt = getattr(opt, "weights_", None)
-    nota_opt = f"La de mayor retorno esperado con volatilidad de hasta {volatilidad_objetivo * 100:.0f} % anual y máximo {maximo_por_activo * 100:.0f} % por activo."
-    if w_opt is None or np.isnan(w_opt).any():
-        minimo = MeanRisk(objective_function=ObjectiveFunction.MINIMIZE_RISK, risk_measure=RiskMeasure.VARIANCE,
-                          max_weights=maximo_por_activo, prior_estimator=prior)
-        minimo.fit(X)
-        w_opt = minimo.weights_
-        nota_opt = ("Ninguna mezcla llega a una volatilidad tan baja: se muestra la de mínima volatilidad posible "
-                    f"con máximo {maximo_por_activo * 100:.0f} % por activo.")
-    hrp = HierarchicalRiskParity(risk_measure=RiskMeasure.VARIANCE, max_weights=maximo_por_activo,
-                                 prior_estimator=EmpiricalPrior(covariance_estimator=LedoitWolf()))
-    hrp.fit(X)
+    w_opt, minima = pesos_optimizada(X, volatilidad_objetivo, maximo_por_activo, prior)
+    nota_opt = (("Ninguna mezcla llega a una volatilidad tan baja: se muestra la de mínima volatilidad posible "
+                 f"con máximo {maximo_por_activo * 100:.0f} % por activo.") if minima else
+                f"La de mayor retorno esperado con volatilidad de hasta {volatilidad_objetivo * 100:.0f} % anual y máximo {maximo_por_activo * 100:.0f} % por activo.")
+    w_hrp = pesos_hrp(X, maximo_por_activo)
     faltan = [a for a in w_bench if a not in activos]
     if faltan:
         avisos.append("El benchmark usa activos que no están en la lista (" + ", ".join(faltan) + "); se agregan solo para él.")
@@ -295,7 +366,7 @@ def calcular(activos: list[str] | None = None, moneda: str = "COP", volatilidad_
     sigma = LedoitWolf().fit(escenarios_todos).covariance_
     salida_metodos = {}
     for nombre, w, nota in (("optimizada", np.asarray(w_opt, dtype=float), nota_opt),
-                            ("hrp", np.asarray(hrp.weights_, dtype=float),
+                            ("hrp", np.asarray(w_hrp, dtype=float),
                              "Reparte el riesgo entre grupos de activos que se mueven parecido; no usa los retornos esperados."),
                             ("benchmark", None, f"Mezcla simple: {nota_bench}.")):
         if w is None:

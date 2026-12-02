@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import numpy as np
 import polars as pl
@@ -113,3 +113,15 @@ def test_volatilidad_imposible_usa_la_minima(valoracion, monkeypatch):
     monkeypatch.setattr(storage, "leer_tabla", _con_ficha(storage.leer_tabla))
     r = asg.calcular(activos=["tes_10a", "acciones_co_igual"], volatilidad_objetivo=0.01, maximo_por_activo=1.0, datos=Datos())
     assert "mínima volatilidad" in r["metodos"]["optimizada"]["nota"]
+
+
+def test_retornos_sin_huecos_si_una_serie_aun_no_tiene_el_ultimo_mes():
+    # Al empezar un mes, la serie mensual del TES todavía no trae el mes recién cerrado: los retornos deben
+    # terminar en el último mes con dato en todas, sin NaN (si no, skfolio rechaza la matriz).
+    d = Datos()
+    corte = date.today().replace(day=1) - timedelta(days=95)
+    d._macro = d._macro.filter((pl.col("serie_id") != "fred_colirltlt01stm") | (pl.col("fecha") <= corte))
+    r, meses, avisos = asg.retornos_mensuales(["efectivo_cop", "tes_10a"], "COP", d, 5)
+    assert not np.isnan(r).any() and len(r) > 40
+    assert meses[-1] < date.today().replace(day=1) - timedelta(days=31)
+    assert avisos

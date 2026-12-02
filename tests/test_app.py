@@ -240,3 +240,25 @@ def test_laboratorio_api(cliente, carpeta_datos):
     assert len(cliente.get("/api/backtest/escenarios").json()) == 1
     assert cliente.delete("/api/backtest/escenarios/Uno", headers=h).json()["escenarios"] == []
     assert cliente.delete("/api/backtest/escenarios/Uno", headers=h).status_code == 404
+
+
+def test_api_validacion_asignacion(cliente, monkeypatch):
+    from invest import validacion_asignacion as va
+
+    llamadas = {}
+
+    def falso(**kw):
+        llamadas.update(kw)
+        if kw["frecuencia"] == "mal":
+            raise ValueError("Frecuencia no válida")
+        return {"periodo": {}, "metodos": {}}
+
+    monkeypatch.setattr(va, "validar", falso)
+    monkeypatch.setattr(va, "validar_factores", lambda: (_ for _ in ()).throw(ValueError("Sin puntajes mensuales")))
+    r = cliente.post("/api/asignacion/validacion", json={"activos": ["efectivo_cop", "tes_10a"], "volatilidad_objetivo": 0.07,
+                                                         "frecuencia": "trimestral"})
+    assert r.status_code == 200, r.text
+    assert r.json()["factores"] == {"error": "Sin puntajes mensuales"}
+    assert llamadas["activos"] == ["efectivo_cop", "tes_10a"] and llamadas["volatilidad_objetivo"] == 0.07
+    assert llamadas["frecuencia"] == "trimestral" and llamadas["benchmark"] is None
+    assert cliente.post("/api/asignacion/validacion", json={"frecuencia": "mal"}).status_code == 400
