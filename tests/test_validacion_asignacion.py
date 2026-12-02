@@ -12,7 +12,7 @@ pytest.importorskip("skfolio", exc_type=ImportError)
 
 from invest import storage  # noqa: E402
 from invest import validacion_asignacion as va  # noqa: E402
-from tests.test_asignacion import Datos, _con_ficha, valoracion  # noqa: E402,F401
+from test_asignacion import Datos, _con_ficha, valoracion  # noqa: E402,F401
 
 
 def test_simular_a_mano():
